@@ -79,7 +79,7 @@ REALITY_SNI="www.lovelive-anime.jp"
 REALITY_PROBE_HOSTS="www.lovelive-anime.jp www.intel.com www.microsoft.com www.nvidia.com www.amd.com"
 REALITY_CERT_LIMIT=8192   # Xray REALITY 的 TLS Certificate 记录硬编码上限（字节）
 DEF_HOP_RANGE="23000-27000"   # Hy2 端口跳跃段，默认不含 RustDesk(21115-21119) 等常用服务段
-SB_VER_DEFAULT="1.12.0"       # sing-box 默认版本
+SB_VER_DEFAULT="1.12.0"       # sing-box 内置基线版本（上游查询失败时回退）
 
 # ---- 节点显示名（只影响客户端里看到的名字，不影响服务/tag/路径）--------------
 # 规则：走 CF 隧道的加 Argo- 前缀；直连 VPS 公网端口的用裸协议名；
@@ -1146,7 +1146,54 @@ install_cloudflared() {
   ok "cloudflared 已安装：$("$CFD_BIN" --version 2>/dev/null | head -1)"
 }
 
-install_singbox() { # $1=update：菜单 7 用（忽略已存在；失败只告警，不终止整轮更新）
+# 点分版本比较：ver_gt A B → A > B 返回 0。按数字段比较，禁止字符串比
+#（字符串里 "1.9" > "1.14"，必须拆段）。
+ver_gt() {
+  local a="${1#v}" b="${2#v}" i n x y
+  local -a A B
+  IFS=. read -r -a A <<< "$a"
+  IFS=. read -r -a B <<< "$b"
+  n=${#A[@]}; (( ${#B[@]} > n )) && n=${#B[@]}
+  for ((i=0; i<n; i++)); do
+    x="${A[i]:-0}"; y="${B[i]:-0}"
+    [[ "$x" =~ ^[0-9]+$ ]] || x=0
+    [[ "$y" =~ ^[0-9]+$ ]] || y=0
+    x=$((10#$x)); y=$((10#$y))
+    (( x > y )) && return 0
+    (( x < y )) && return 1
+  done
+  return 1
+}
+
+# 查上游最新稳定版：GitHub releases/latest 会 302 到 /tag/vX.Y.Z。
+# 复用 GH_PROXY_CACHE / GH_PROXY_LIST；网络失败返回 1，由调用方回退内置基线。
+sb_latest_ver() {
+  local url="https://github.com/SagerNet/sing-box/releases/latest" m eff tag cached tries=0
+  local -a order=()
+  if ! cached="$(gh_proxy_read)"; then
+    cached="$(gh_proxy_probe "$url")"
+    gh_proxy_save "$cached"
+  fi
+  order+=("$cached")
+  for m in "${GH_PROXY_LIST[@]}"; do
+    [[ "$m" == "$cached" ]] || order+=("$m")
+  done
+  for m in "${order[@]}"; do
+    # 最多试 3 个源，每个 8 秒；全挂时别让菜单 7 干等一分钟。
+    tries=$((tries + 1)); (( tries > 3 )) && break
+    # -I + -L 只取跳转，不下载 release 页面；url_effective 末尾就是 tag。
+    eff="$(curl -fsSLI --connect-timeout 4 --max-time 8 -o /dev/null \
+          -w '%{url_effective}' "${m}${url}" 2>/dev/null || true)"
+    eff="${eff%/}"
+    tag="${eff##*/}"
+    [[ "$tag" =~ ^v?([0-9]+(\.[0-9]+){1,3})$ ]] || continue
+    printf '%s' "${tag#v}"
+    return 0
+  done
+  return 1
+}
+
+install_singbox() { # $1=update（菜单 7 用，忽略已存在；失败只告警）；$2=指定版本
   local arch; arch="$(detect_arch)"
   [[ "$arch" == "unknown" ]] && die "不支持的架构：$(uname -m)"
   local mode="${1:-}"
@@ -1156,7 +1203,7 @@ install_singbox() { # $1=update：菜单 7 用（忽略已存在；失败只告�
     return 0
   fi
 
-  local ver="${SB_VER:-$SB_VER_DEFAULT}"
+  local ver="${2:-${SB_VER:-$SB_VER_DEFAULT}}"
   local pkg="sing-box-${ver}-linux-${arch}"
   local url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/${pkg}.tar.gz"
 
@@ -1179,8 +1226,46 @@ install_singbox() { # $1=update：菜单 7 用（忽略已存在；失败只告�
     die "$bad"
   fi
 
-  install -m 0755 "$bin" "$SB_BIN"
+  # 更新前备份旧二进制。下载/解压都成功了才走到这里，失败不会碰旧版。
+  local bak=""
+  if [[ -x "$SB_BIN" ]]; then
+    bak="${SB_BIN}.bak"
+    if ! cp -a "$SB_BIN" "$bak" 2>/dev/null; then
+      rm -rf "$tmp"
+      warn "备份旧 sing-box 失败，取消更新（${bak}）"
+      if [[ "$mode" == "update" ]]; then return 1; fi
+      die "备份旧 sing-box 失败，取消安装"
+    fi
+  fi
+
+  if ! install -m 0755 "$bin" "$SB_BIN" 2>/dev/null; then
+    [[ -n "$bak" && -f "$bak" ]] && cp -a "$bak" "$SB_BIN" 2>/dev/null || true
+    rm -rf "$tmp"
+    warn "sing-box 二进制写入失败（保持原版本）"
+    if [[ "$mode" == "update" ]]; then return 1; fi
+    die "sing-box 二进制写入失败"
+  fi
+
+  # 配置校验不通过就回滚，别把服务重启成一个起不来的版本。
+  if [[ -s "$SBCONF" ]] && ! "$SB_BIN" check -c "$SBCONF" >/dev/null 2>&1; then
+    err "sing-box v${ver} 配置校验失败，回滚旧版："
+    "$SB_BIN" check -c "$SBCONF" 2>&1 | tail -10
+    if [[ -n "$bak" && -f "$bak" ]]; then
+      if install -m 0755 "$bak" "$SB_BIN" 2>/dev/null || cp -a "$bak" "$SB_BIN" 2>/dev/null; then
+        info "已恢复旧版：$("$SB_BIN" version 2>/dev/null | head -1)"
+      else
+        err "回滚失败：无法写回 ${SB_BIN}，手工恢复：cp -a ${bak} ${SB_BIN}"
+      fi
+    else
+      rm -f "$SB_BIN"
+      warn "无旧版备份，已移除新二进制"
+    fi
+    rm -rf "$tmp"
+    return 1
+  fi
+
   rm -rf "$tmp"
+  [[ -n "$bak" ]] && info "旧版已备份：${bak}"
   # update 模式下由调用方统一汇报「更新为」，避免同一行打印两遍
   [[ "$mode" == "update" ]] || ok "sing-box 已安装：$("$SB_BIN" version 2>/dev/null | head -1)"
 }
@@ -3672,7 +3757,7 @@ do_update() {
     amd64) pkg="Xray-linux-64.zip" ;;
   esac
   if ! has unzip; then pkg_install unzip || warn "缺 unzip，Xray 可能更新失败"; fi
-  local tmp up_x=0 up_c=0 up_s=0
+  local tmp up_x=0 up_c=0 up_s=0 sb_failed=0 sb_was_active=0
 
   # ---- Xray ----
   # 原来只判 fetch 成功，unzip / install 失败也照样打「更新为」：改成整串 &&，
@@ -3700,15 +3785,53 @@ do_update() {
   fi
   rm -f "$tmp"
 
-  # ---- sing-box（原来完全没有更新入口，版本锁死在 SB_VER_DEFAULT）----
-  local want="${SB_VER:-$SB_VER_DEFAULT}"
+  # ---- sing-box（跟随上游最新稳定版；SB_VER 可强制指定）----
   if [[ -x "$SB_BIN" ]]; then
-    local cur; cur="$("$SB_BIN" version 2>/dev/null | head -1 | awk '{print $3}')"
-    if [[ "$cur" == "$want" ]]; then
-      info "sing-box 已是 v${want}（脚本内置版本），跳过"
-    elif install_singbox update; then
-      ok "sing-box 更新为：$("$SB_BIN" version 2>/dev/null | head -1)"
-      up_s=1
+    local cur latest="" want="" yn=""
+    cur="$("$SB_BIN" version 2>/dev/null | head -1 | awk '{print $3}')"
+    svc_active "$SVC_SB" && sb_was_active=1
+
+    if [[ -n "${SB_VER:-}" ]]; then
+      want="$SB_VER"
+      info "按 SB_VER 指定版本：v${want}"
+    else
+      latest="$(sb_latest_ver || true)"
+      if [[ -z "$latest" ]]; then
+        warn "查不到上游最新稳定版（GitHub 不可达），回退脚本内置基线 v${SB_VER_DEFAULT}"
+        # 只在基线比当前新、或当前版本未知时才回退；不能把已装的新版降级。
+        if [[ -z "$cur" ]] || ver_gt "$SB_VER_DEFAULT" "$cur"; then
+          want="$SB_VER_DEFAULT"
+        else
+          info "sing-box 当前 v${cur} 不低于内置基线 v${SB_VER_DEFAULT}，保持"
+        fi
+      elif [[ -n "$cur" && "$cur" == "$latest" ]]; then
+        info "sing-box 已是最新稳定版 v${cur}"
+      elif [[ -z "$cur" ]] || ver_gt "$latest" "$cur"; then
+        printf '  发现 sing-box 新版本：v%s → v%s\n' "${cur:-未知}" "$latest"
+        if [[ -t 0 ]]; then
+          reading "  升级？(y/N) " yn
+          if [[ "${yn,,}" == "y" ]]; then
+            want="$latest"
+          else
+            info "保持 v${cur}（要强制升级：SB_VER=${latest} $(cmd_prefix) update）"
+          fi
+        else
+          info "非交互环境不自动升级（要升级：SB_VER=${latest} $(cmd_prefix) update）"
+        fi
+      else
+        info "sing-box 当前 v${cur}，不低于上游最新 v${latest}，跳过"
+      fi
+    fi
+
+    if [[ -n "$want" && "$cur" != "$want" ]]; then
+      if install_singbox update "$want"; then
+        ok "sing-box 更新为：$("$SB_BIN" version 2>/dev/null | head -1)"
+        up_s=1
+      else
+        sb_failed=1
+      fi
+    elif [[ -n "$want" ]]; then
+      info "sing-box 已是 v${want}，跳过下载"
     fi
   else
     info "sing-box 未安装，跳过（菜单 14 开直连协议时会自动安装）"
@@ -3719,8 +3842,30 @@ do_update() {
     (( up_x )) && systemctl restart "$SVC_XRAY" 2>/dev/null
     if (( up_c )) && [[ -s "$TOKEN_FILE" ]]; then systemctl restart "$SVC_TUN" 2>/dev/null; fi
     if (( up_s )); then
-      if svc_active "$SVC_SB"; then
+      if (( sb_was_active )); then
         systemctl restart "$SVC_SB" 2>/dev/null
+        sleep 2
+        if ! svc_active "$SVC_SB"; then
+          err "sing-box 新版本启动失败，回滚旧版："
+          journalctl -u "$SVC_SB" -n 15 --no-pager 2>/dev/null | tail -15
+          if [[ -f "${SB_BIN}.bak" ]]; then
+            if install -m 0755 "${SB_BIN}.bak" "$SB_BIN" 2>/dev/null \
+               || cp -a "${SB_BIN}.bak" "$SB_BIN" 2>/dev/null; then
+              systemctl restart "$SVC_SB" 2>/dev/null
+              sleep 1
+              if svc_active "$SVC_SB"; then
+                info "已回滚并恢复旧版运行"
+              else
+                err "回滚后仍起不来，查 journalctl -u ${SVC_SB} -n 50"
+              fi
+            else
+              err "回滚写入失败，手工恢复：cp -a ${SB_BIN}.bak ${SB_BIN} && systemctl restart ${SVC_SB}"
+            fi
+          else
+            err "没有备份可回滚（${SB_BIN}.bak 不存在）"
+          fi
+          up_s=0; sb_failed=1
+        fi
       else
         info "sing-box 当前未运行，新版本下次启动时生效"
       fi
@@ -3728,7 +3873,11 @@ do_update() {
     sleep 1
     ok "已重启受影响的服务"
   else
-    warn "三个内核都未更新，服务保持原状"
+    if (( sb_failed )); then
+      warn "sing-box 更新失败，已回滚；服务保持旧版"
+    else
+      warn "三个内核都未更新，服务保持原状"
+    fi
   fi
 }
 
@@ -5955,7 +6104,8 @@ argox v${VERSION} — Cloudflare Argo 隧道 + Xray 一键部署
   curl -fsSL <地址> | bash     ← 不推荐，请先 curl -o 下来看一眼
 
   GitHub 下载源会自动探测并缓存在 ${GH_PROXY_CACHE}；删掉该文件即重新选源。
-  sing-box 版本跟随脚本内置 ${SB_VER_DEFAULT}；可用 SB_VER=x.y.z ${B} update 指定。
+  sing-box 默认查上游最新稳定版（GitHub 不可达时回退内置 ${SB_VER_DEFAULT}）；
+  发现新版会先询问；可用 SB_VER=x.y.z ${B} update 跳过确认并强制指定。
 EOF
       ;;
     *) err "未知命令：$1（用 --help 查看）"; exit 1 ;;
